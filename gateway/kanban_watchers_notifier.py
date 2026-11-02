@@ -709,11 +709,15 @@ class _KanbanNotification:
         return True
 
     async def _send_pings(self) -> bool:
-        """Send every text ping; False when a send failed (claim already rewound/dropped)."""
+        """Send formatted pings + artifacts. Returns False if delivery failed (cursor rewound by handler)."""
         for ev in self.d["events"]:
             msg = self.format_event(ev)
             if msg is None:
                 continue
+            if self.board_slug == 'encargos' and self.platform_str == 'telegram':
+                from gateway.puerta_encargos_notifications import aviso_evento
+                payload=ev.payload or {}
+                msg=aviso_evento(ev.kind,payload.get('summary') or '',payload.get('reason') or '')
             # Non-push adapters (api_server) always report SendResult(success=False)
             # from send(); treating that as failure would drop the sub forever and
             # make the wake path unreachable. Skip the doomed send; the self-post
@@ -764,6 +768,30 @@ class _KanbanNotification:
         self.adapter = adapter
         from gateway.wake import adapter_supports_push
         self.is_push_adapter = adapter_supports_push(adapter)
+
+        # La Puerta owns its close message. Suppress ONLY a completed event whose
+        # exact task and destination have a durable, accepted close in its outbox.
+        # Pending is not a send failure: rewind, keep the subscription and let the
+        # existing Puerta retry pump deliver. Other events and destinations stay visible.
+        if self.board_slug == 'encargos' and self.platform_str == 'telegram':
+            from gateway.puerta_encargos_notifications import estado_cierre
+            eventos=[]
+            for ev in self.d['events']:
+                cierre=(await asyncio.to_thread(estado_cierre,self.task_id,str(self.sub['chat_id']))) if ev.kind=='completed' else 'ajeno'
+                if cierre == 'pendiente':
+                    await self.rewind()
+                    return
+                if cierre == 'entregado':
+                    dm=self.sub.get('delivery_metadata')
+                    metadata=dict(dm) if isinstance(dm,dict) else {}
+                    if self.sub.get('thread_id') and not metadata.get('thread_id'):
+                        metadata['thread_id']=self.sub['thread_id']
+                    await self.runner._deliver_kanban_artifacts(
+                        adapter=adapter, chat_id=self.sub['chat_id'],
+                        metadata=metadata, event_payload=ev.payload, task=self.d['task'])
+                    continue
+                eventos.append(ev)
+            self.d={**self.d,'events':eventos}
 
         # Pings, artifact uploads (media policy) and the wake text (display.language) all read the
         # SUBSCRIBER profile's config; the notifier thread itself runs in the launch profile's scope.
